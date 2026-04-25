@@ -1,0 +1,6 @@
+{
+  "name": "Silvie AI",
+  "description": "A calm, dependable AI voice assistant focused on health, longevity, and high-legibility design.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["voice_interaction", "translation_en_de"]
+}
