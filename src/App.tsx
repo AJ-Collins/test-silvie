@@ -1,374 +1,967 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Mic, Square, Globe, Volume2, VolumeX } from 'lucide-react';
+import { Mic, MicOff, Volume2, VolumeX, Globe, ChevronDown } from 'lucide-react';
 
-// Types
+// ── Types ──────────────────────────────────────────────────────────────────
 type Language = 'en' | 'de';
+
 type Message = {
+  id: string;
   role: 'user' | 'assistant';
   content: string;
+  timestamp: Date;
 };
 
+type AppState = 'idle' | 'listening' | 'processing' | 'speaking';
+
+// ── Constants ──────────────────────────────────────────────────────────────
+const API_BASE = 'https://silvie.youwel.app';
+
+const COPY = {
+  en: {
+    tapToSpeak: 'Tap to speak',
+    listening: 'Listening…',
+    processing: 'Thinking…',
+    speaking: 'Speaking…',
+    stop: 'Stop',
+    greeting: "Hello! I'm Silvie, your AI assistant from youwel. I help across 9 everyday areas — from health to travel. How can I help you today?",
+    error: "I'm having trouble connecting right now. Please try again.",
+    health: 'Health',
+    longevity: 'Longevity',
+    support: 'Support',
+  },
+  de: {
+    tapToSpeak: 'Zum Sprechen tippen',
+    listening: 'Ich höre zu…',
+    processing: 'Ich denke nach…',
+    speaking: 'Ich spreche…',
+    stop: 'Stopp',
+    greeting: 'Hallo! Ich bin Silvie, Ihre KI-Assistentin von youwel. Ich helfe Ihnen in 9 Lebensbereichen — von Gesundheit bis zur nächsten Reise. Wie kann ich Ihnen helfen?',
+    error: 'Ich habe gerade Verbindungsprobleme. Bitte versuchen Sie es noch einmal.',
+    health: 'Gesundheit',
+    longevity: 'Langlebigkeit',
+    support: 'Unterstützung',
+  },
+};
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+function uid() {
+  return Math.random().toString(36).slice(2, 9);
+}
+
+function formatTime(d: Date) {
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+// Markdown-lite renderer: bold, italic, numbered lists, bullet lists
+function renderContent(text: string): string {
+  let html = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  // Bold
+  html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+  // Italic
+  html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
+
+  // Split into paragraphs / lists
+  const lines = html.split('\n');
+  const out: string[] = [];
+  let inList = false;
+  let listType = '';
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      if (inList) {
+        out.push(`</${listType}>`);
+        inList = false;
+      }
+      continue;
+    }
+
+    const ol = line.match(/^(\d+)\.\s+(.*)/);
+    const ul = line.match(/^[-•]\s+(.*)/);
+
+    if (ol) {
+      if (!inList || listType !== 'ol') {
+        if (inList) out.push(`</${listType}>`);
+        out.push('<ol>');
+        inList = true;
+        listType = 'ol';
+      }
+      out.push(`<li>${ol[2]}</li>`);
+    } else if (ul) {
+      if (!inList || listType !== 'ul') {
+        if (inList) out.push(`</${listType}>`);
+        out.push('<ul>');
+        inList = true;
+        listType = 'ul';
+      }
+      out.push(`<li>${ul[1]}</li>`);
+    } else {
+      if (inList) {
+        out.push(`</${listType}>`);
+        inList = false;
+      }
+      out.push(`<p>${line}</p>`);
+    }
+  }
+
+  if (inList) out.push(`</${listType}>`);
+  return out.join('');
+}
+
+// ── Main Component ─────────────────────────────────────────────────────────
 export default function App() {
   const [lang, setLang] = useState<Language>('en');
   const [messages, setMessages] = useState<Message[]>([]);
-  const [isListening, setIsListening] = useState(false);
-  const [isThinking, setIsThinking] = useState(false);
-  const [currentTranscript, setCurrentTranscript] = useState('');
-  const [isReadingAloud, setIsReadingAloud] = useState(false);
-  
+  const [state, setState] = useState<AppState>('idle');
+  const [transcript, setTranscript] = useState('');
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string>('');
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recognitionRef = useRef<any>(null);
   const synthRef = useRef<SpeechSynthesis | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  // Initialize Speech APIs
+  // ── Init ─────────────────────────────────────────────────────────────────
   useEffect(() => {
     synthRef.current = window.speechSynthesis;
-    
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = lang === 'en' ? 'en-US' : 'de-DE';
+    const browsLang = navigator.language.split('-')[0];
+    if (browsLang === 'de') setLang('de');
 
-      recognition.onresult = (event: any) => {
-        let interimTranscript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            // We'll let the final result be set by the API usually, 
-            // but for real-time we show it here
-          } else {
-            interimTranscript += event.results[i][0].transcript;
-          }
-        }
-        setCurrentTranscript(interimTranscript || event.results[event.results.length - 1][0].transcript);
-      };
+    // Session ID
+    let sid = sessionStorage.getItem('silvie_session');
+    if (!sid) { sid = uid(); sessionStorage.setItem('silvie_session', sid); }
+    setSessionId(sid);
 
-      recognitionRef.current = recognition;
-    }
+    // Show greeting
+    const greeting: Message = {
+      id: uid(),
+      role: 'assistant',
+      content: COPY[browsLang === 'de' ? 'de' : 'en'].greeting,
+      timestamp: new Date(),
+    };
+    setMessages([greeting]);
 
     return () => {
-      if (synthRef.current) synthRef.current.cancel();
+      synthRef.current?.cancel();
+      abortRef.current?.abort();
     };
-  }, [lang]);
-
-  // Browser language detection
-  useEffect(() => {
-    const browserLang = navigator.language.split('-')[0];
-    if (browserLang === 'de') setLang('de');
   }, []);
 
-  // Auto scroll to bottom
+  // ── Speech Recognition init ───────────────────────────────────────────────
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTo({
-        top: scrollRef.current.scrollHeight,
-        behavior: 'smooth'
-      });
-    }
-  }, [messages, isThinking, currentTranscript]);
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) return;
+    const rec = new SR();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = lang === 'en' ? 'en-US' : 'de-DE';
+    rec.onresult = (e: any) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        interim += e.results[i][0].transcript;
+      }
+      setTranscript(interim);
+    };
+    recognitionRef.current = rec;
+  }, [lang]);
 
-  const toggleLanguage = () => {
-    setLang(prev => prev === 'en' ? 'de' : 'en');
+  // ── Auto-scroll ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, state, transcript]);
+
+  const handleScroll = useCallback(() => {
+    if (!scrollRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
+    setShowScrollBtn(scrollHeight - scrollTop - clientHeight > 120);
+  }, []);
+
+  const scrollToBottom = () =>
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+
+  // ── Language toggle ───────────────────────────────────────────────────────
+  const toggleLang = () => {
+    const next = lang === 'en' ? 'de' : 'en';
+    setLang(next);
     if (recognitionRef.current) {
-      recognitionRef.current.lang = lang === 'en' ? 'de-DE' : 'en-US';
+      recognitionRef.current.lang = next === 'en' ? 'en-US' : 'de-DE';
     }
   };
 
-  const startListening = async () => {
-    if (isReadingAloud) stopReadAloud();
-    
-    setCurrentTranscript('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = async () => {
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/wav' });
-        await handleAudioSubmission(audioBlob);
-        stream.getTracks().forEach(track => track.stop());
-      };
-
-      mediaRecorder.start();
-      if (recognitionRef.current) recognitionRef.current.start();
-      setIsListening(true);
-    } catch (err) {
-      console.error("Failed to start recording:", err);
-      // Fallback
-      setIsListening(true);
-      setTimeout(() => stopListening(), 3000);
-    }
-  };
-
-  const stopListening = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    if (recognitionRef.current) recognitionRef.current.stop();
-    setIsListening(false);
-  };
-
-  const handleAudioSubmission = async (audioBlob: Blob) => {
-    setIsThinking(true);
-    
-    // Final transcript capture
-    const transcript = currentTranscript;
-    if (transcript) {
-      setMessages(prev => [...prev, { role: 'user', content: transcript }]);
-    }
-    setCurrentTranscript('');
-
-    try {
-      const formData = new FormData();
-      formData.append('audio', audioBlob);
-      // Adding language context if API supports it
-      formData.append('language', lang);
-
-      const response = await fetch('https://silvie.youwel.app/predict-stream', {
-        method: 'POST',
-        body: formData
-      });
-      
-      if (!response.ok) throw new Error('API request failed');
-      
-      const data = await response.json();
-      // Assuming response format { text: "..." }
-      const assistantMsg = data.text || (lang === 'en' ? "I couldn't process that. Could you repeat?" : "Ich konnte das nicht verarbeiten. Könntest du das wiederholen?");
-      
-      setMessages(prev => [...prev, { role: 'assistant', content: assistantMsg }]);
-      readAloud(assistantMsg);
-    } catch (error) {
-      console.error("API error:", error);
-      // Fallback message for demo if API fails
-      const fallback = lang === 'en' ? "I'm having trouble connecting right now, but I'm here to help!" : "Ich habe gerade Verbindungsprobleme, aber ich bin für dich da!";
-      setMessages(prev => [...prev, { role: 'assistant', content: fallback }]);
-      readAloud(fallback);
-    } finally {
-      setIsThinking(false);
-    }
-  };
-
-  const readAloud = (text: string) => {
+  // ── Read aloud ────────────────────────────────────────────────────────────
+  const readAloud = useCallback((text: string, id: string) => {
     if (!synthRef.current) return;
     synthRef.current.cancel();
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.lang = lang === 'en' ? 'en-US' : 'de-DE';
+    utt.rate = 0.95;
+    utt.onstart = () => { setSpeakingId(id); setState('speaking'); };
+    utt.onend = () => { setSpeakingId(null); setState('idle'); };
+    utt.onerror = () => { setSpeakingId(null); setState('idle'); };
+    synthRef.current.speak(utt);
+  }, [lang]);
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = lang === 'en' ? 'en-US' : 'de-DE';
-    utterance.onstart = () => setIsReadingAloud(true);
-    utterance.onend = () => setIsReadingAloud(false);
-    utterance.onerror = () => setIsReadingAloud(false);
+  const stopSpeaking = useCallback(() => {
+    synthRef.current?.cancel();
+    setSpeakingId(null);
+    setState('idle');
+  }, []);
 
-    synthRef.current.speak(utterance);
-  };
+  // ── Mic control ───────────────────────────────────────────────────────────
+  const startListening = useCallback(async () => {
+    if (state !== 'idle') return;
+    stopSpeaking();
+    setTranscript('');
 
-  const stopReadAloud = () => {
-    if (synthRef.current) {
-      synthRef.current.cancel();
-      setIsReadingAloud(false);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = async () => {
+        const blob = new Blob(audioChunksRef.current, { type: 'audio/wav' });
+        stream.getTracks().forEach((t) => t.stop());
+        await sendAudio(blob);
+      };
+
+      recorder.start();
+      try { recognitionRef.current?.start(); } catch (_) { }
+      setState('listening');
+    } catch {
+      setState('idle');
     }
+  }, [state, lang]);
+
+  const stopListening = useCallback(() => {
+    if (state !== 'listening') return;
+    try { mediaRecorderRef.current?.stop(); } catch (_) { }
+    try { recognitionRef.current?.stop(); } catch (_) { }
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    setState('processing');
+  }, [state]);
+
+  const sendAudio = useCallback(async (blob: Blob) => {
+    const userText = transcript.trim();
+
+    // Optimistically add user message
+    if (userText) {
+      setMessages((prev) => [
+        ...prev,
+        { id: uid(), role: 'user', content: userText, timestamp: new Date() },
+      ]);
+    }
+    setTranscript('');
+    setState('processing');
+
+    try {
+      const form = new FormData();
+      form.append('audio', blob, 'recording.wav');
+      form.append('language', lang);
+      form.append('session_id', sessionId);
+
+      abortRef.current = new AbortController();
+      const res = await fetch(`${API_BASE}/predict-stream`, {
+        method: 'POST',
+        body: form,
+        signal: abortRef.current.signal,
+      });
+
+      if (!res.ok) throw new Error('API error');
+
+      const data = await res.json();
+      const text = data.text || COPY[lang].error;
+      if (data.session_id) setSessionId(data.session_id);
+
+      const msg: Message = {
+        id: uid(),
+        role: 'assistant',
+        content: text,
+        timestamp: new Date(),
+      };
+      setMessages((prev) => [...prev, msg]);
+      readAloud(text, msg.id);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') { setState('idle'); return; }
+      const msg: Message = {
+        id: uid(),
+        role: 'assistant',
+        content: COPY[lang].error,
+        timestamp: new Date(),
+      };
+      setMessages((prev) => [...prev, msg]);
+      setState('idle');
+    }
+  }, [transcript, lang, sessionId, readAloud]);
+
+  const handleMicClick = () => {
+    if (state === 'listening') stopListening();
+    else if (state === 'idle') startListening();
   };
 
+  const c = COPY[lang];
+
+  // ── State label ───────────────────────────────────────────────────────────
+  const stateLabel =
+    state === 'listening' ? c.listening
+      : state === 'processing' ? c.processing
+        : state === 'speaking' ? c.speaking
+          : c.tapToSpeak;
+
+  const isActive = state !== 'idle';
+
+  // ── Render
   return (
-    <div className="flex flex-col h-screen overflow-hidden font-body text-on-surface">
-      {/* Top Bar */}
-      <nav className="fixed top-0 w-full z-50 flex justify-between items-center px-6 md:px-10 h-20 bg-background/80 backdrop-blur-xl border-b border-surface-container-high shadow-lg">
-        <div className="flex items-center gap-8 md:gap-12">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full bg-neon-green/20 flex items-center justify-center">
-              <div className="w-4 h-4 bg-neon-green rotate-45 rounded-sm" />
-            </div>
-            <h1 className="text-2xl font-bold text-neon-green tracking-tighter">Silvie</h1>
+    <div className="app-shell">
+      {/* ── Ambient background ── */}
+      <div className="bg-ambient" aria-hidden />
+
+      {/* ── Nav ── */}
+      <header className="nav">
+        <div className="nav-left">
+          <div className="logo-mark" aria-hidden>
+            <span className="logo-diamond" />
           </div>
-          
-          <div className="hidden md:flex items-center gap-8">
-            {['Health', 'Longevity', 'Support'].map(item => (
-              <button 
-                key={item}
-                className="font-display font-medium text-lg text-on-surface/60 hover:text-neon-green transition-colors"
-              >
-                {item}
-              </button>
-            ))}
-          </div>
+          <span className="logo-text">Silvie</span>
         </div>
-        
-        <div className="flex items-center gap-4">
-          {isReadingAloud && (
-            <button 
-              onClick={stopReadAloud}
-              className="p-3 rounded-full bg-error-container text-white animate-pulse"
-              title="Stop Reading Aloud"
+
+        <div className="nav-right">
+          {(state === 'speaking' || speakingId) && (
+            <button
+              className="icon-btn icon-btn--muted"
+              onClick={stopSpeaking}
+              aria-label="Stop speaking"
             >
-              <VolumeX size={20} />
+              <VolumeX size={16} />
             </button>
           )}
-          <button 
-            onClick={toggleLanguage}
-            className="flex items-center gap-2 px-6 py-2 rounded-full bg-surface-container hover:bg-surface-container-high transition-all text-neon-green font-display font-medium border border-outline-variant/30 active:scale-95"
+          <button
+            className="lang-btn"
+            onClick={toggleLang}
+            aria-label="Toggle language"
           >
-            <Globe size={18} />
-            <span className="text-lg">{lang === 'en' ? 'EN / DE' : 'DE / EN'}</span>
+            <Globe size={14} />
+            <span>{lang === 'en' ? 'EN' : 'DE'}</span>
           </button>
         </div>
-      </nav>
+      </header>
 
-      {/* Main Content Area */}
-      <main className="flex-1 mt-20 mb-28 overflow-hidden relative flex flex-col items-center">
-        {/* Subtle Background Elements */}
-        <div className="absolute inset-0 bg-gradient-to-b from-surface-container-low/20 to-transparent pointer-events-none" />
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-neon-green/5 blur-[120px] rounded-full pointer-events-none" />
-
-        {/* Scrollable conversation */}
-        <div 
-          ref={scrollRef}
-          className="w-full max-w-4xl flex-1 overflow-y-auto px-6 py-8 space-y-8 scrollbar-hide"
-        >
-          <AnimatePresence mode="popLayout">
-            {messages.map((msg, idx) => (
+      {/* ── Chat area ── */}
+      <main
+        className="chat-area"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        role="log"
+        aria-live="polite"
+        aria-label="Conversation"
+      >
+        <div className="chat-inner">
+          <AnimatePresence initial={false}>
+            {messages.map((msg) => (
               <motion.div
-                key={idx}
-                initial={{ opacity: 0, y: 20, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                className={`flex flex-col gap-2 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                key={msg.id}
+                className={`msg-row msg-row--${msg.role}`}
+                initial={{ opacity: 0, y: 14 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
               >
-                <div className={`flex items-center gap-2 mb-1 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
-                   <span className="text-[10px] uppercase tracking-widest font-bold opacity-40">
-                    {msg.role === 'user' ? (lang === 'en' ? 'You' : 'Du') : 'Silvie'}
-                  </span>
-                </div>
-                <div className={`
-                  max-w-[85%] p-6 rounded-3xl group relative
-                  ${msg.role === 'user' 
-                    ? 'glass-card rounded-tr-none' 
-                    : 'bg-neon-green text-on-primary-container rounded-tl-none font-medium shadow-[0_0_30px_rgba(0,255,127,0.2)]'}
-                `}>
-                  <p className={`leading-relaxed ${msg.role === 'assistant' ? 'italic' : ''}`}>{msg.content}</p>
-                  
-                  {msg.role === 'assistant' && (
-                    <button 
-                      onClick={() => readAloud(msg.content)}
-                      className="absolute -right-12 top-1/2 -translate-y-1/2 p-2 rounded-full hover:bg-neon-green/10 text-neon-green opacity-0 group-hover:opacity-100 transition-opacity"
-                    >
-                      <Volume2 size={20} />
-                    </button>
+                {msg.role === 'assistant' && (
+                  <div className="avatar" aria-hidden>S</div>
+                )}
+                <div className={`bubble bubble--${msg.role}`}>
+                  {msg.role === 'assistant' ? (
+                    <div
+                      className="bubble-content"
+                      dangerouslySetInnerHTML={{ __html: renderContent(msg.content) }}
+                    />
+                  ) : (
+                    <p className="bubble-content">{msg.content}</p>
                   )}
+                  <div className="bubble-meta">
+                    <time className="bubble-time">{formatTime(msg.timestamp)}</time>
+                    {msg.role === 'assistant' && (
+                      <button
+                        className={`tts-btn ${speakingId === msg.id ? 'tts-btn--active' : ''}`}
+                        onClick={() =>
+                          speakingId === msg.id
+                            ? stopSpeaking()
+                            : readAloud(msg.content, msg.id)
+                        }
+                        aria-label={speakingId === msg.id ? 'Stop reading' : 'Read aloud'}
+                      >
+                        {speakingId === msg.id
+                          ? <VolumeX size={12} />
+                          : <Volume2 size={12} />
+                        }
+                      </button>
+                    )}
+                  </div>
                 </div>
               </motion.div>
             ))}
-            
-            {currentTranscript && isListening && (
+
+            {/* Live transcript while listening */}
+            {transcript && state === 'listening' && (
               <motion.div
+                key="transcript"
+                className="msg-row msg-row--user"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                className="flex flex-col items-end gap-2"
               >
-                <div className="glass-card p-6 rounded-3xl rounded-tr-none border-neon-green/40 opacity-70">
-                  <p className="italic text-on-surface/80">{currentTranscript}</p>
+                <div className="bubble bubble--user bubble--draft">
+                  <p className="bubble-content">{transcript}</p>
                 </div>
-                <span className="text-[10px] uppercase tracking-widest font-bold opacity-40">
-                  {lang === 'en' ? 'Speaking...' : 'Du sprichst...'}
-                </span>
               </motion.div>
             )}
-            
-            {isThinking && (
+
+            {/* Thinking dots */}
+            {state === 'processing' && (
               <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                className="flex items-center gap-3 py-4"
+                key="thinking"
+                className="msg-row msg-row--assistant"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
               >
-                <div className="flex gap-1">
-                  {[0, 1, 2].map(i => (
-                    <motion.div
-                      key={i}
-                      animate={{ scale: [1, 1.5, 1], opacity: [0.3, 1, 0.3] }}
-                      transition={{ duration: 1, repeat: Infinity, delay: i * 0.2 }}
-                      className="w-2 h-2 bg-neon-green rounded-full"
-                    />
-                  ))}
+                <div className="avatar" aria-hidden>S</div>
+                <div className="bubble bubble--assistant bubble--thinking">
+                  <ThinkingDots />
                 </div>
-                <span className="text-xs font-bold uppercase tracking-widest text-on-surface-variant">
-                  {lang === 'en' ? 'Silvie is thinking...' : 'Silvie denkt nach...'}
-                </span>
               </motion.div>
             )}
           </AnimatePresence>
-        </div>
 
-        {/* Interaction Hub (Floating at bottom of main) */}
-        <div className="w-full max-w-4xl px-6 pb-4 flex flex-col items-center gap-8 bg-gradient-to-t from-background via-background to-transparent pt-12">
-          
-          {/* Waveform Visualization */}
-          {isListening && (
-            <div className="flex items-end gap-1 h-12">
-              {[...Array(12)].map((_, i) => (
-                <motion.div
-                  key={i}
-                  animate={{ height: [8, Math.random() * 32 + 8, 8] }}
-                  transition={{ duration: 0.5, repeat: Infinity, delay: i * 0.05 }}
-                  className="w-1 bg-neon-green rounded-full"
-                />
-              ))}
-            </div>
-          )}
-
-          {/* Central Diamond */}
-          <div className="relative group">
-            <motion.button
-              whileTap={{ scale: 0.9 }}
-              onClick={isListening ? stopListening : startListening}
-              className={`
-                w-28 h-28 rotate-45 flex items-center justify-center transition-all duration-500
-                ${isListening ? 'bg-error-container diamond-pulse' : 'bg-neon-green diamond-shadow hover:diamond-pulse'}
-                relative z-10 border-4 border-white/10 rounded-xl
-              `}
-            >
-              <div className="-rotate-45 flex flex-col items-center">
-                {isListening ? (
-                  <Square className="text-white fill-white" size={32} />
-                ) : (
-                  <Mic className="text-black" size={32} fill="currentColor" />
-                )}
-              </div>
-            </motion.button>
-            <div className={`absolute -inset-4 rounded-full blur-2xl opacity-20 -z-0 transition-bg duration-500 ${isListening ? 'bg-error' : 'bg-neon-green'}`} />
-          </div>
-
-          <p className={`text-sm font-bold tracking-[0.2em] uppercase transition-colors duration-500 ${isListening ? 'text-error animate-pulse' : 'text-neon-green'}`}>
-            {isListening 
-              ? (lang === 'en' ? 'Listening...' : 'Ich höre zu...') 
-              : (lang === 'en' ? 'Tap to Speak' : 'Zum Sprechen tippen')}
-          </p>
-
+          <div ref={messagesEndRef} />
         </div>
       </main>
 
-      {/* Bottom Navigation */}
-      <footer className="fixed bottom-0 left-0 w-full z-50 flex justify-center items-center h-28 pb-6 bg-surface-container-low/90 backdrop-blur-2xl border-t border-surface-container-high rounded-t-[40px] shadow-2xl">
-        <button 
-          onClick={isListening ? stopListening : startListening}
-          className={`
-            flex flex-col items-center gap-1 rounded-2xl px-12 py-3 transition-all active:scale-95 min-w-[120px]
-            ${isListening ? 'bg-error text-white animate-pulse' : 'bg-neon-green text-black'}
-          `}
-        >
-          {isListening ? <Square size={24} fill="currentColor" /> : <Mic size={24} fill="currentColor" />}
-          <span className="text-[12px] font-display font-bold uppercase tracking-widest leading-none">
-            {isListening ? (lang === 'en' ? 'Stop' : 'Stopp') : (lang === 'en' ? 'Assistant' : 'Assistent')}
+      {/* ── Scroll-to-bottom ── */}
+      <AnimatePresence>
+        {showScrollBtn && (
+          <motion.button
+            className="scroll-btn"
+            onClick={scrollToBottom}
+            initial={{ opacity: 0, scale: 0.8 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.8 }}
+            aria-label="Scroll to bottom"
+          >
+            <ChevronDown size={16} />
+          </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* ── Input bar ── */}
+      <footer className="input-bar">
+        <div className="input-inner">
+          {/* Waveform */}
+          <AnimatePresence>
+            {state === 'listening' && (
+              <motion.div
+                className="waveform"
+                initial={{ opacity: 0, width: 0 }}
+                animate={{ opacity: 1, width: 'auto' }}
+                exit={{ opacity: 0, width: 0 }}
+                aria-hidden
+              >
+                {Array.from({ length: 9 }).map((_, i) => (
+                  <WaveBar key={i} delay={i * 0.07} />
+                ))}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* State label */}
+          <span className={`state-label ${isActive ? 'state-label--active' : ''}`}>
+            {stateLabel}
           </span>
-        </button>
+
+          {/* Mic button */}
+          <motion.button
+            className={`mic-btn ${state === 'listening'
+              ? 'mic-btn--recording'
+              : state === 'processing'
+                ? 'mic-btn--processing'
+                : ''
+              }`}
+            onClick={handleMicClick}
+            whileTap={{ scale: 0.9 }}
+            disabled={state === 'processing' || state === 'speaking'}
+            aria-label={state === 'listening' ? 'Stop recording' : 'Start recording'}
+          >
+            {state === 'listening' ? (
+              <MicOff size={20} strokeWidth={2} />
+            ) : (
+              <Mic size={20} strokeWidth={2} />
+            )}
+          </motion.button>
+        </div>
       </footer>
+
+      {/* ── Inline styles ── */}
+      <style>{styles}</style>
     </div>
   );
 }
+
+// ── Sub-components ─────────────────────────────────────────────────────────
+function ThinkingDots() {
+  return (
+    <div className="thinking-dots" aria-label="Thinking">
+      {[0, 1, 2].map((i) => (
+        <motion.span
+          key={i}
+          className="dot"
+          animate={{ opacity: [0.3, 1, 0.3], y: [0, -4, 0] }}
+          transition={{ duration: 1, repeat: Infinity, delay: i * 0.18 }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function WaveBar({ delay }: { delay: number; key?: number | string }) {
+  return (
+    <motion.span
+      className="wave-bar"
+      animate={{ scaleY: [0.3, 1, 0.3] }}
+      transition={{ duration: 0.6, repeat: Infinity, delay, ease: 'easeInOut' }}
+    />
+  );
+}
+
+// ── Styles ─────────────────────────────────────────────────────────────────
+const styles = `
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:        #020804;
+    --surface-0: #0c150f;
+    --surface-1: #141e17;
+    --surface-2: #18221b;
+    --surface-3: #222c25;
+    --outline:   #3b4b3c;
+    --outline-hi:#849584;
+    --on-surface:#dae5db;
+    --on-muted:  #b9cbb8;
+    --green:     #00FF7F;
+    --green-dim: rgba(0,255,127,0.12);
+    --green-glow:rgba(0,255,127,0.22);
+    --error:     #93000a;
+    --radius-sm: 6px;
+    --radius-md: 12px;
+    --radius-lg: 20px;
+    --nav-h:     52px;
+    --bar-h:     64px;
+    --font-d:    "Lexend", sans-serif;
+    --font-b:    "Public Sans", sans-serif;
+    --ease-out:  cubic-bezier(0.22,1,0.36,1);
+  }
+
+  /* Shell */
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--on-surface);
+    font-family: var(--font-b);
+    position: relative;
+  }
+
+  /* Ambient glow */
+  .bg-ambient {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse 60% 40% at 50% 100%, rgba(0,255,127,0.06) 0%, transparent 70%);
+    z-index: 0;
+  }
+
+  /* Nav */
+  .nav {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: var(--nav-h);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: rgba(2,8,4,0.92);
+    border-bottom: 1px solid var(--outline);
+    z-index: 50;
+    backdrop-filter: blur(8px);
+  }
+
+  .nav-left { display: flex; align-items: center; gap: 10px; }
+  .nav-right { display: flex; align-items: center; gap: 8px; }
+
+  .logo-mark {
+    width: 26px; height: 26px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .logo-diamond {
+    display: block;
+    width: 12px; height: 12px;
+    background: var(--green);
+    transform: rotate(45deg);
+    border-radius: 2px;
+    box-shadow: 0 0 10px var(--green-glow);
+  }
+  .logo-text {
+    font-family: var(--font-d);
+    font-weight: 700;
+    font-size: 1.1rem;
+    color: var(--green);
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+
+  .nav-links {
+    display: flex;
+    gap: 2px;
+    margin-left: 8px;
+  }
+  .nav-link {
+    font-family: var(--font-d);
+    font-size: 0.7rem;
+    font-weight: 500;
+    color: var(--on-muted);
+    text-decoration: none;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    transition: color 0.15s, background 0.15s;
+    letter-spacing: 0.02em;
+  }
+  .nav-link:hover { color: var(--green); background: var(--green-dim); }
+
+  .lang-btn {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    border: 1px solid var(--outline);
+    background: var(--surface-1);
+    color: var(--green);
+    font-family: var(--font-d);
+    font-size: 0.68rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+    letter-spacing: 0.08em;
+  }
+  .lang-btn:hover { background: var(--surface-2); border-color: var(--green); }
+
+  .icon-btn {
+    display: flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: 1px solid var(--outline);
+    background: var(--surface-1);
+    color: var(--on-muted);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .icon-btn--muted { color: var(--error); border-color: var(--error); background: rgba(147,0,10,0.12); }
+  .icon-btn:hover { background: var(--surface-2); }
+
+  /* Chat */
+  .chat-area {
+    flex: 1;
+    overflow-y: auto;
+    padding-top: calc(var(--nav-h) + 16px);
+    padding-bottom: calc(var(--bar-h) + 24px);
+    scroll-behavior: smooth;
+    position: relative;
+    z-index: 1;
+  }
+  .chat-area::-webkit-scrollbar { width: 4px; }
+  .chat-area::-webkit-scrollbar-track { background: transparent; }
+  .chat-area::-webkit-scrollbar-thumb { background: var(--outline); border-radius: 2px; }
+
+  .chat-inner {
+    max-width: 700px;
+    margin: 0 auto;
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  /* Message rows */
+  .msg-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .msg-row--user {
+    flex-direction: row-reverse;
+  }
+
+  /* Avatar */
+  .avatar {
+    flex-shrink: 0;
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    background: var(--green);
+    color: #003917;
+    font-family: var(--font-d);
+    font-size: 0.65rem;
+    font-weight: 800;
+    display: flex; align-items: center; justify-content: center;
+    letter-spacing: -0.02em;
+    box-shadow: 0 0 12px var(--green-glow);
+    margin-top: 2px;
+  }
+
+  /* Bubbles */
+  .bubble {
+    max-width: min(78%, 560px);
+    border-radius: var(--radius-lg);
+    padding: 10px 14px 8px;
+    position: relative;
+  }
+
+  .bubble--assistant {
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+    border-top-left-radius: 4px;
+  }
+
+  .bubble--user {
+    background: var(--green);
+    color: #003917;
+    border-top-right-radius: 4px;
+  }
+
+  .bubble--draft {
+    opacity: 0.65;
+    background: var(--surface-3);
+    color: var(--on-muted);
+    border: 1px dashed var(--outline-hi);
+  }
+
+  .bubble--thinking {
+    background: var(--surface-1);
+    border: 1px solid var(--outline);
+    padding: 12px 16px;
+  }
+
+  .bubble-content {
+    font-size: 0.82rem;
+    line-height: 1.65;
+    color: inherit;
+  }
+
+  /* Markdown content inside assistant bubbles */
+  .bubble--assistant .bubble-content p {
+    margin-bottom: 6px;
+    color: var(--on-surface);
+  }
+  .bubble--assistant .bubble-content p:last-child { margin-bottom: 0; }
+  .bubble--assistant .bubble-content ol,
+  .bubble--assistant .bubble-content ul {
+    padding-left: 18px;
+    margin: 4px 0 6px;
+    color: var(--on-surface);
+  }
+  .bubble--assistant .bubble-content li { margin-bottom: 3px; }
+  .bubble--assistant .bubble-content strong { color: var(--green); font-weight: 600; }
+  .bubble--assistant .bubble-content em { color: var(--on-muted); font-style: italic; }
+
+  .bubble-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 5px;
+  }
+
+  .bubble-time {
+    font-size: 0.6rem;
+    color: var(--on-muted);
+    opacity: 0.6;
+    font-family: var(--font-d);
+    letter-spacing: 0.03em;
+  }
+
+  .tts-btn {
+    display: flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px;
+    border-radius: 50%;
+    border: 1px solid var(--outline);
+    background: transparent;
+    color: var(--on-muted);
+    cursor: pointer;
+    transition: all 0.15s;
+    opacity: 0;
+  }
+  .bubble:hover .tts-btn { opacity: 1; }
+  .tts-btn--active { color: var(--green); border-color: var(--green); opacity: 1 !important; }
+  .tts-btn:hover { color: var(--green); border-color: var(--green); background: var(--green-dim); }
+
+  /* Thinking dots */
+  .thinking-dots { display: flex; gap: 5px; align-items: center; padding: 2px 0; }
+  .dot {
+    display: block;
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+  }
+
+  /* Scroll button */
+  .scroll-btn {
+    position: fixed;
+    bottom: calc(var(--bar-h) + 16px);
+    left: 50%; transform: translateX(-50%);
+    z-index: 40;
+    display: flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    color: var(--on-muted);
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+    transition: all 0.15s;
+  }
+  .scroll-btn:hover { background: var(--surface-3); color: var(--green); }
+
+  /* Input bar */
+  .input-bar {
+    position: fixed;
+    bottom: 0; left: 0; right: 0;
+    height: var(--bar-h);
+    background: rgba(2,8,4,0.95);
+    border-top: 1px solid var(--outline);
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 16px;
+    backdrop-filter: blur(8px);
+  }
+
+  .input-inner {
+    width: 100%;
+    max-width: 700px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    background: var(--surface-1);
+    border: 1px solid var(--outline);
+    border-radius: 99px;
+    padding: 0 6px 0 14px;
+    transition: border-color 0.2s;
+  }
+  .input-inner:focus-within,
+  .input-inner:has(.mic-btn--recording) {
+    border-color: var(--green);
+    box-shadow: 0 0 0 2px var(--green-dim);
+  }
+
+  /* Waveform */
+  .waveform {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 24px;
+    overflow: hidden;
+  }
+  .wave-bar {
+    display: block;
+    width: 3px;
+    height: 18px;
+    border-radius: 2px;
+    background: var(--green);
+    transform-origin: center;
+  }
+
+  /* State label */
+  .state-label {
+    flex: 1;
+    font-family: var(--font-d);
+    font-size: 0.7rem;
+    font-weight: 500;
+    color: var(--on-muted);
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: color 0.2s;
+  }
+  .state-label--active { color: var(--green); }
+
+  /* Mic button */
+  .mic-btn {
+    flex-shrink: 0;
+    width: 36px; height: 36px;
+    border-radius: 50%;
+    border: none;
+    background: var(--green);
+    color: #003917;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: background 0.2s, box-shadow 0.2s;
+  }
+  .mic-btn:hover { box-shadow: 0 0 16px var(--green-glow); }
+  .mic-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .mic-btn--recording {
+    background: var(--error);
+    color: #fff;
+    animation: pulse-ring 1.4s ease-out infinite;
+  }
+  .mic-btn--processing {
+    background: var(--surface-3);
+    color: var(--on-muted);
+  }
+
+  @keyframes pulse-ring {
+    0%   { box-shadow: 0 0 0 0 rgba(147,0,10,0.5); }
+    70%  { box-shadow: 0 0 0 10px rgba(147,0,10,0); }
+    100% { box-shadow: 0 0 0 0 rgba(147,0,10,0); }
+  }
+
+  /* ── Responsive ── */
+  @media (max-width: 600px) {
+    :root {
+      --nav-h: 48px;
+      --bar-h: 60px;
+    }
+    .nav-links { display: none; }
+    .logo-text { font-size: 1rem; }
+    .chat-inner { padding: 6px 10px; gap: 16px; }
+    .bubble { padding: 8px 12px 6px; }
+    .bubble-content { font-size: 0.79rem; }
+    .input-inner { height: 42px; padding: 0 5px 0 12px; }
+    .state-label { font-size: 0.65rem; }
+    .mic-btn { width: 34px; height: 34px; }
+    .avatar { width: 24px; height: 24px; font-size: 0.6rem; }
+    .msg-row { gap: 7px; }
+    .bubble-time { font-size: 0.55rem; }
+  }
+
+  @media (max-width: 380px) {
+    .bubble-content { font-size: 0.76rem; }
+    .lang-btn span { display: none; }
+    .lang-btn { padding: 4px 7px; }
+  }
+`;

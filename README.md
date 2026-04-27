@@ -110,18 +110,6 @@ python src/predict.py
 
 ---
 
-## How It Differs from the Old Classifier
-
-| Old System (SilvieNet)    | New System (SilvieGen)       |
-|--------------------------|------------------------------|
-| Classifies intent         | Generates full answer text   |
-| Returns a label           | Returns a natural language sentence |
-| Fixed predefined answers  | Dynamic, context-aware responses |
-| LSTM classifier           | Seq2Seq Transformer          |
-| Output: "funding"         | Output: "youwel.app is supported through..." |
-
----
-
 ## Example Outputs
 
 ```
